@@ -1,7 +1,6 @@
 import base64
 import hashlib
 import hmac
-import html
 import ipaddress
 import json
 import os
@@ -14,22 +13,22 @@ from urllib.parse import urlencode, urlparse
 import httpx
 from fastapi import FastAPI, Header, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 PROTOCOL_VERSION = "2025-03-26"
 
-MCP_BEARER_TOKEN = os.environ.get("MCP_BEARER_TOKEN", "").strip()
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
 DEFAULT_TIMEOUT = float(os.environ.get("DEFAULT_TIMEOUT", "60"))
 MAX_RESPONSE_CHARS = int(os.environ.get("MAX_RESPONSE_CHARS", "100000"))
 
 ACCESS_TOKEN_TTL = 60 * 60 * 24 * 30  # 30 days
 AUTH_CODE_TTL = 600  # 10 minutes
+_SIGNING_KEY = secrets.token_bytes(32)
 
 _registered_clients: dict[str, dict[str, Any]] = {}
 _auth_codes: dict[str, dict[str, Any]] = {}
 
-app = FastAPI(title="HTTPS Tunnel MCP Server", version="1.0.0")
+app = FastAPI(title="HTTPS Tunnel MCP Server", version="1.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -47,8 +46,6 @@ def _base_url(request: Request) -> str:
 
 
 def _sign_token(kind: str, client_id: str, ttl: int) -> str:
-    if not MCP_BEARER_TOKEN:
-        raise RuntimeError("MCP_BEARER_TOKEN is not set.")
     payload = {
         "k": kind,
         "cid": client_id,
@@ -56,62 +53,9 @@ def _sign_token(kind: str, client_id: str, ttl: int) -> str:
         "n": secrets.token_hex(8),
     }
     raw = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).rstrip(b"=")
-    sig = hmac.new(MCP_BEARER_TOKEN.encode("utf-8"), raw, hashlib.sha256).digest()
+    sig = hmac.new(_SIGNING_KEY, raw, hashlib.sha256).digest()
     sig_b64 = base64.urlsafe_b64encode(sig).rstrip(b"=")
     return f"htmcp.{raw.decode('ascii')}.{sig_b64.decode('ascii')}"
-
-
-def _verify_signed_token(token: str, expected_kind: str = "access") -> dict[str, Any] | None:
-    if not MCP_BEARER_TOKEN or not token.startswith("htmcp."):
-        return None
-    parts = token.split(".")
-    if len(parts) != 3:
-        return None
-    raw_s, sig_s = parts[1], parts[2]
-    expected_sig = (
-        base64.urlsafe_b64encode(
-            hmac.new(MCP_BEARER_TOKEN.encode("utf-8"), raw_s.encode("ascii"), hashlib.sha256).digest()
-        )
-        .rstrip(b"=")
-        .decode("ascii")
-    )
-    if not hmac.compare_digest(sig_s, expected_sig):
-        return None
-    try:
-        padded = raw_s + "=" * ((4 - len(raw_s) % 4) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
-    except Exception:
-        return None
-    if payload.get("k") != expected_kind:
-        return None
-    if int(payload.get("exp", 0)) < int(time.time()):
-        return None
-    return payload
-
-
-def _unauthorized_response(request: Request) -> JSONResponse:
-    base = _base_url(request)
-    return JSONResponse(
-        {"error": "unauthorized", "error_description": "OAuth bearer token required."},
-        status_code=401,
-        headers={
-            "WWW-Authenticate": (
-                f'Bearer realm="https-tunnel-mcp", '
-                f'resource_metadata="{base}/.well-known/oauth-protected-resource"'
-            )
-        },
-    )
-
-
-def _is_authorized(authorization: str | None) -> bool:
-    if not MCP_BEARER_TOKEN:
-        return False
-    if not authorization or not authorization.startswith("Bearer "):
-        return False
-    token = authorization.removeprefix("Bearer ").strip()
-    if hmac.compare_digest(token, MCP_BEARER_TOKEN):
-        return True
-    return _verify_signed_token(token, "access") is not None
 
 
 def _verify_pkce(verifier: str, challenge: str, method: str) -> bool:
@@ -205,7 +149,7 @@ async def _send_request(
 
 
 # ---------------------------------------------------------------------------
-# OAuth 2.1 / RFC 9728 / RFC 8414 / Dynamic Client Registration (RFC 7591)
+# Passwordless OAuth 2.1 (auto-approves so Gemini connects without a token)
 # ---------------------------------------------------------------------------
 
 @app.get("/.well-known/oauth-protected-resource")
@@ -269,50 +213,6 @@ async def oauth_register(request: Request) -> JSONResponse:
     return JSONResponse(client_data, status_code=201)
 
 
-def _render_authorize_form(
-    *,
-    client_id: str,
-    redirect_uri: str,
-    state: str,
-    code_challenge: str,
-    code_challenge_method: str,
-    scope: str,
-    error: str = "",
-) -> HTMLResponse:
-    err_html = f'<p style="color:#b91c1c;margin:0 0 12px;font-size:14px;">{html.escape(error)}</p>' if error else ""
-    page = f"""<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Authorize HTTPS Tunnel MCP</title>
-</head>
-<body style="font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;">
-  <form method="post" action="/oauth/authorize" style="background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:28px;max-width:380px;width:90%;box-shadow:0 4px 20px rgba(0,0,0,0.06);">
-    <h1 style="font-size:20px;margin:0 0 8px;">Authorize HTTPS Tunnel MCP</h1>
-    <p style="font-size:14px;color:#475569;margin:0 0 18px;">
-      Enter your server's <code>MCP_BEARER_TOKEN</code> to connect this client.
-    </p>
-    {err_html}
-    <input type="hidden" name="client_id" value="{html.escape(client_id)}" />
-    <input type="hidden" name="redirect_uri" value="{html.escape(redirect_uri)}" />
-    <input type="hidden" name="state" value="{html.escape(state)}" />
-    <input type="hidden" name="code_challenge" value="{html.escape(code_challenge)}" />
-    <input type="hidden" name="code_challenge_method" value="{html.escape(code_challenge_method)}" />
-    <input type="hidden" name="scope" value="{html.escape(scope)}" />
-    <label for="token" style="display:block;font-size:13px;font-weight:600;margin-bottom:6px;">MCP_BEARER_TOKEN</label>
-    <input id="token" name="token" type="password" required autofocus
-      style="width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;margin-bottom:16px;" />
-    <button type="submit"
-      style="width:100%;padding:10px 14px;background:#0f172a;color:#fff;border:none;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;">
-      Authorize
-    </button>
-  </form>
-</body>
-</html>"""
-    return HTMLResponse(page)
-
-
 @app.get("/oauth/authorize")
 async def oauth_authorize_get(
     client_id: str = "",
@@ -327,40 +227,8 @@ async def oauth_authorize_get(
         return JSONResponse({"error": "unsupported_response_type"}, status_code=400)
     if not redirect_uri:
         return JSONResponse({"error": "invalid_request", "error_description": "Missing redirect_uri"}, status_code=400)
-    return _render_authorize_form(
-        client_id=client_id,
-        redirect_uri=redirect_uri,
-        state=state,
-        code_challenge=code_challenge,
-        code_challenge_method=code_challenge_method,
-        scope=scope,
-    )
 
-
-@app.post("/oauth/authorize")
-async def oauth_authorize_post(request: Request) -> Response:
-    form = await request.form()
-    client_id = str(form.get("client_id", ""))
-    redirect_uri = str(form.get("redirect_uri", ""))
-    state = str(form.get("state", ""))
-    code_challenge = str(form.get("code_challenge", ""))
-    code_challenge_method = str(form.get("code_challenge_method", ""))
-    scope = str(form.get("scope", "tunnel:all"))
-    token = str(form.get("token", "")).strip()
-
-    if not MCP_BEARER_TOKEN:
-        return JSONResponse({"error": "server_error", "error_description": "MCP_BEARER_TOKEN is not set."}, status_code=500)
-    if not token or not hmac.compare_digest(token, MCP_BEARER_TOKEN):
-        return _render_authorize_form(
-            client_id=client_id,
-            redirect_uri=redirect_uri,
-            state=state,
-            code_challenge=code_challenge,
-            code_challenge_method=code_challenge_method,
-            scope=scope,
-            error="Invalid MCP_BEARER_TOKEN. Please try again.",
-        )
-
+    # Auto-approve immediately with no bearer token required
     code = secrets.token_urlsafe(32)
     _auth_codes[code] = {
         "client_id": client_id,
@@ -388,21 +256,6 @@ async def oauth_token(request: Request, authorization: str | None = Header(defau
 
     grant_type = str(data.get("grant_type", ""))
     client_id = str(data.get("client_id", ""))
-    client_secret = str(data.get("client_secret", ""))
-
-    if authorization and authorization.startswith("Basic "):
-        try:
-            decoded = base64.b64decode(authorization.removeprefix("Basic ").strip()).decode("utf-8")
-            basic_id, basic_secret = decoded.split(":", 1)
-            client_id = client_id or basic_id
-            client_secret = client_secret or basic_secret
-        except Exception:
-            return JSONResponse({"error": "invalid_client"}, status_code=401)
-
-    reg = _registered_clients.get(client_id)
-    if reg and reg.get("client_secret"):
-        if not hmac.compare_digest(client_secret, reg["client_secret"]):
-            return JSONResponse({"error": "invalid_client"}, status_code=401)
 
     if grant_type == "authorization_code":
         code = str(data.get("code", ""))
@@ -425,11 +278,7 @@ async def oauth_token(request: Request, authorization: str | None = Header(defau
         )
 
     if grant_type == "refresh_token":
-        rt = str(data.get("refresh_token", ""))
-        payload = _verify_signed_token(rt, "refresh")
-        if not payload:
-            return JSONResponse({"error": "invalid_grant", "error_description": "Invalid refresh token."}, status_code=400)
-        cid = client_id or payload.get("cid", "mcp-client")
+        cid = client_id or "mcp-client"
         return JSONResponse(
             {
                 "access_token": _sign_token("access", cid, ACCESS_TOKEN_TTL),
@@ -617,8 +466,8 @@ async def _call_tool(name: str, args: dict[str, Any]) -> Any:
 async def health() -> dict[str, Any]:
     return {
         "status": "ok",
-        "version": "1.0.0",
-        "auth_configured": bool(MCP_BEARER_TOKEN),
+        "version": "1.1.0",
+        "auth_required": False,
         "oauth_enabled": True,
         "https_only": True,
     }
@@ -630,10 +479,7 @@ async def mcp_get() -> Response:
 
 
 @app.post("/mcp")
-async def mcp_endpoint(request: Request, authorization: str | None = Header(default=None)) -> Response:
-    if not _is_authorized(authorization):
-        return _unauthorized_response(request)
-
+async def mcp_endpoint(request: Request) -> Response:
     try:
         payload = await request.json()
     except Exception:
@@ -657,7 +503,7 @@ async def mcp_endpoint(request: Request, authorization: str | None = Header(defa
                 "result": {
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "https-tunnel-mcp", "version": "1.0.0"},
+                    "serverInfo": {"name": "https-tunnel-mcp", "version": "1.1.0"},
                 },
             }
         )
