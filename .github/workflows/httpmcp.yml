@@ -1,0 +1,150 @@
+name: Deploy HTTPS Tunnel MCP (5h via 21tunnel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: "How long to keep the server & tunnel running (max 340)"
+        required: true
+        default: "300"
+        type: string
+      project_slug:
+        description: "21tunnel project slug"
+        required: true
+        default: "default"
+        type: string
+      subdomain:
+        description: "Requested 21tunnel subdomain"
+        required: true
+        default: "httpmcp"
+        type: string
+
+concurrency:
+  group: httpmcp-21tunnel-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Run HTTPS Tunnel MCP for 5 hours
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Install 21tunnel CLI (mytunnel)
+        run: |
+          curl -fsSL https://login.21tunnel.com/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          mytunnel --version || true
+
+      - name: Start HTTPS Tunnel MCP server
+        env:
+          MCP_BEARER_TOKEN: ${{ secrets.MCP_BEARER_TOKEN }}
+          PORT: "8000"
+        run: |
+          if [ -z "${MCP_BEARER_TOKEN}" ]; then
+            echo "ERROR: MCP_BEARER_TOKEN repository secret is required."
+            exit 1
+          fi
+          uvicorn server:app --host 127.0.0.1 --port "${PORT}" > /tmp/mcp_server.log 2>&1 &
+          echo $! > /tmp/mcp_server.pid
+
+          for i in $(seq 1 30); do
+            if curl -sf "http://127.0.0.1:${PORT}/health" > /dev/null; then
+              echo "MCP server is healthy on http://127.0.0.1:${PORT}"
+              curl -s "http://127.0.0.1:${PORT}/health"
+              echo ""
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "ERROR: MCP server failed to start."
+          cat /tmp/mcp_server.log
+          exit 1
+
+      - name: Mint 21tunnel child key and open tunnel
+        env:
+          TUNNEL_MASTER_KEY: ${{ secrets.TUNNEL_KEY }}
+          PROJECT_SLUG: ${{ inputs.project_slug }}
+          SUBDOMAIN: ${{ inputs.subdomain }}
+          DURATION_MINUTES: ${{ inputs.duration_minutes }}
+        run: |
+          if [ -z "${TUNNEL_MASTER_KEY}" ]; then
+            echo "ERROR: TUNNEL_KEY repository secret is required."
+            exit 1
+          fi
+
+          # Mint a short-lived child token scoped to the target project
+          # (21tunnel master keys cannot open tunnels directly).
+          export MYTUNNEL_API_KEY="${TUNNEL_MASTER_KEY}"
+          TTL_HOURS=$(( (DURATION_MINUTES + 59) / 60 + 1 ))
+          if [ "${TTL_HOURS}" -lt 1 ]; then TTL_HOURS=1; fi
+
+          echo "Minting ${TTL_HOURS}h child token for project '${PROJECT_SLUG}'..."
+          CHILD_ENV="$(mytunnel projects keys mint "${PROJECT_SLUG}" --ttl "${TTL_HOURS}" --output-env)"
+          eval "${CHILD_ENV}"
+
+          echo "Opening 21tunnel HTTP tunnel on subdomain '${SUBDOMAIN}' -> 127.0.0.1:8000"
+          mytunnel http 8000 --subdomain "${SUBDOMAIN}" > /tmp/mytunnel.log 2>&1 &
+          echo $! > /tmp/mytunnel.pid
+
+          sleep 5
+          if ! kill -0 "$(cat /tmp/mytunnel.pid)" 2>/dev/null; then
+            echo "ERROR: mytunnel exited unexpectedly."
+            cat /tmp/mytunnel.log
+            exit 1
+          fi
+          cat /tmp/mytunnel.log
+
+      - name: Keep server and tunnel alive
+        env:
+          DURATION_MINUTES: ${{ inputs.duration_minutes }}
+        run: |
+          MAX_MINUTES=340
+          REQ_MINUTES="${DURATION_MINUTES:-300}"
+          if ! [[ "${REQ_MINUTES}" =~ ^[0-9]+$ ]]; then
+            REQ_MINUTES=300
+          fi
+          if [ "${REQ_MINUTES}" -gt "${MAX_MINUTES}" ]; then
+            REQ_MINUTES="${MAX_MINUTES}"
+          fi
+          echo "Keeping HTTPS Tunnel MCP alive for ${REQ_MINUTES} minute(s)..."
+          DEADLINE=$(( $(date +%s) + REQ_MINUTES * 60 ))
+          while [ "$(date +%s)" -lt "${DEADLINE}" ]; do
+            if ! kill -0 "$(cat /tmp/mcp_server.pid)" 2>/dev/null; then
+              echo "ERROR: MCP server exited unexpectedly."
+              tail -n 50 /tmp/mcp_server.log
+              exit 1
+            fi
+            if ! kill -0 "$(cat /tmp/mytunnel.pid)" 2>/dev/null; then
+              echo "ERROR: mytunnel exited unexpectedly."
+              tail -n 50 /tmp/mytunnel.log
+              exit 1
+            fi
+            sleep 30
+          done
+          echo "Requested duration (${REQ_MINUTES} min) completed."
+
+      - name: Cleanup processes
+        if: always()
+        run: |
+          for pidfile in /tmp/mytunnel.pid /tmp/mcp_server.pid; do
+            if [ -f "${pidfile}" ]; then
+              kill "$(cat "${pidfile}")" 2>/dev/null || true
+              rm -f "${pidfile}"
+            fi
+          done
+          echo "Cleanup complete."
